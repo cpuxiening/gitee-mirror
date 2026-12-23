@@ -1,0 +1,62 @@
+name: gitee-mirror
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: gitee-mirror
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        repo:
+          - agent-skills
+          - auto-work-flow
+          - auto-work-flow-backup
+          - ai-edc
+          - wiki-influx
+          - dbd-common
+          - clinical-calculator
+          - sds-platform
+          - toolbox
+          - clinical-calculator-service
+          - feishu_utils
+          - personal-skills
+          - smart-sampler
+          - standard-library-versions
+          - clinflash-cf
+          - mobile-auto
+          - RuoYi-Vue3-FastAPI
+    steps:
+      - name: mirror ${{ matrix.repo }}
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GH_PAT: ${{ secrets.GH_PAT }}
+          REPO: ${{ matrix.repo }}
+        run: |
+          set -uo pipefail
+          src="https://xiening000:${GITEE_TOKEN}@gitee.com/xiening000/${REPO}.git"
+          dst="https://cpuxiening:${GH_PAT}@github.com/cpuxiening/${REPO}.git"
+          ok=0
+          for i in 1 2 3 4; do
+            rm -rf repo.git
+            if git clone --mirror "$src" repo.git; then ok=1; break; fi
+            echo "clone attempt $i failed"; sleep 15
+          done
+          [ "$ok" -eq 1 ] || { echo "clone failed"; exit 1; }
+          cd repo.git
+          for i in 1 2 3 4; do
+            if git push --mirror "$dst"; then echo "push ok"; exit 0; fi
+            echo "push attempt $i failed"; sleep 25
+          done
+          echo "push failed"; exit 1
