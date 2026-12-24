@@ -1,4 +1,4 @@
-name: gitee-mirror
+name: bidirectional-mirror
 
 on:
   schedule:
@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: gitee-mirror
+  group: bidirectional-mirror
   cancel-in-progress: false
 
 permissions:
@@ -38,25 +38,64 @@ jobs:
           - mobile-auto
           - RuoYi-Vue3-FastAPI
     steps:
-      - name: mirror ${{ matrix.repo }}
+      - name: sync ${{ matrix.repo }}
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
           GH_PAT: ${{ secrets.GH_PAT }}
           REPO: ${{ matrix.repo }}
         run: |
           set -uo pipefail
-          src="https://xiening000:${GITEE_TOKEN}@gitee.com/xiening000/${REPO}.git"
-          dst="https://cpuxiening:${GH_PAT}@github.com/cpuxiening/${REPO}.git"
-          ok=0
-          for i in 1 2 3 4; do
-            rm -rf repo.git
-            if git clone --mirror "$src" repo.git; then ok=1; break; fi
-            echo "clone attempt $i failed"; sleep 15
+          gitee="https://xiening000:${GITEE_TOKEN}@gitee.com/xiening000/${REPO}.git"
+          github="https://cpuxiening:${GH_PAT}@github.com/cpuxiening/${REPO}.git"
+
+          rm -rf work.git
+          git init --bare -q work.git
+          cd work.git
+          git remote add gitee "$gitee"
+          git remote add github "$github"
+          git fetch -q gitee "+refs/heads/*:refs/gitee/heads/*" "+refs/tags/*:refs/gitee/tags/*" || echo "warn: fetch gitee"
+          git fetch -q github "+refs/heads/*:refs/github/heads/*" "+refs/tags/*:refs/github/tags/*" || echo "warn: fetch github"
+
+          conflicted=0
+
+          branches=$( { git for-each-ref --format='%(refname:strip=3)' refs/gitee/heads; git for-each-ref --format='%(refname:strip=3)' refs/github/heads; } | sort -u )
+          for b in $branches; do
+            g=$(git rev-parse --verify -q "refs/gitee/heads/$b" || true)
+            h=$(git rev-parse --verify -q "refs/github/heads/$b" || true)
+            if [ -z "$g" ] && [ -n "$h" ]; then
+              echo "branch $b: github-only -> push to gitee"
+              git push gitee "refs/github/heads/$b:refs/heads/$b" || conflicted=1
+            elif [ -n "$g" ] && [ -z "$h" ]; then
+              echo "branch $b: gitee-only -> push to github"
+              git push github "refs/gitee/heads/$b:refs/heads/$b" || conflicted=1
+            elif [ "$g" = "$h" ]; then
+              echo "branch $b: in sync"
+            elif git merge-base --is-ancestor "$g" "$h"; then
+              echo "branch $b: github ahead -> fast-forward to gitee"
+              git push gitee "refs/github/heads/$b:refs/heads/$b" || conflicted=1
+            elif git merge-base --is-ancestor "$h" "$g"; then
+              echo "branch $b: gitee ahead -> fast-forward to github"
+              git push github "refs/gitee/heads/$b:refs/heads/$b" || conflicted=1
+            else
+              echo "::warning::branch $b DIVERGED (both sides changed). Skipped, manual merge needed."
+              conflicted=1
+            fi
           done
-          [ "$ok" -eq 1 ] || { echo "clone failed"; exit 1; }
-          cd repo.git
-          for i in 1 2 3 4; do
-            if git push --mirror "$dst"; then echo "push ok"; exit 0; fi
-            echo "push attempt $i failed"; sleep 25
+
+          tags=$( { git for-each-ref --format='%(refname:strip=3)' refs/gitee/tags; git for-each-ref --format='%(refname:strip=3)' refs/github/tags; } | sort -u )
+          for t in $tags; do
+            gt=$(git rev-parse --verify -q "refs/gitee/tags/$t" || true)
+            ht=$(git rev-parse --verify -q "refs/github/tags/$t" || true)
+            if [ -z "$ht" ] && [ -n "$gt" ]; then
+              echo "tag $t: gitee-only -> push to github"
+              git push github "refs/gitee/tags/$t:refs/tags/$t" || conflicted=1
+            elif [ -z "$gt" ] && [ -n "$ht" ]; then
+              echo "tag $t: github-only -> push to gitee"
+              git push gitee "refs/github/tags/$t:refs/tags/$t" || conflicted=1
+            elif [ "$gt" != "$ht" ]; then
+              echo "::warning::tag $t points to different commits on both sides. Skipped."
+              conflicted=1
+            fi
           done
-          echo "push failed"; exit 1
+
+          exit $conflicted
